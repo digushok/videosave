@@ -1,16 +1,18 @@
 // ==UserScript==
 // @name         Ozon: сохранение видео из отзывов
 // @namespace    https://github.com/digushok/videosave
-// @version      1.0.0
+// @version      1.1.0
 // @description  Находит видео в отзывах Ozon (mp4 и HLS/m3u8) и позволяет скачать их одним кликом
 // @match        https://www.ozon.ru/*
 // @match        https://ozon.ru/*
 // @match        https://*.ozon.ru/*
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
-// @grant        GM_addStyle
 // @grant        GM_setClipboard
+// @grant        GM_registerMenuCommand
 // @grant        unsafeWindow
+// @connect      ozone.ru
+// @connect      ozon.ru
 // @connect      *
 // ==/UserScript==
 
@@ -18,16 +20,34 @@
   'use strict';
 
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
-  const VIDEO_RE = /https?:(?:\/\/|\\\/\\\/|\\u002F\\u002F)[^\s"'<>\\]*?(?:\\\/|\/|\\u002F)[^\s"'<>]*?\.(?:m3u8|mp4|webm|mov)(?:\?[^\s"'<>\\]*)?/gi;
-  const found = new Map(); // url -> {url, kind, source, time}
+  const LOG = (...a) => console.log('%c[OzonVideo]', 'color:#005bff;font-weight:bold', ...a);
+
+  // Видео отзывов Ozon: https://vr-1.ozone.ru/sashimi/video-72/<ID>/asset_1_h264.mp4?type=review&fragmented=true
+  const OZON_VIDEO_RE = /ozone\.ru\/(?:sashimi\/)?video-\d+\/[^/?#"'\s]+\/[^?#"'\s]+/i;
+  const MEDIA_RE = /\.(?:m3u8|mp4|webm|mov)(?:[?#]|$)/i;
+  const looksLikeVideo = (u) => !!u && (MEDIA_RE.test(u) || OZON_VIDEO_RE.test(u));
+  const URL_IN_TEXT_RE = /https?:(?:\/\/|\\\/\\\/|\\u002F\\u002F)[^\s"'<>\\]*?(?:\\\/|\/|\\u002F)[^\s"'<>]*?\.(?:m3u8|mp4|webm|mov)(?:\?[^\s"'<>\\]*)?/gi;
+
+  const found = new Map(); // key -> {url, kind, source, time, id}
 
   // ---------------------------------------------------------------------------
   // Сбор ссылок
   // ---------------------------------------------------------------------------
   function normalizeUrl(raw) {
-    let u = raw.replace(/\\u002F/gi, '/').replace(/\\\//g, '/').replace(/&amp;/g, '&');
-    try { return new URL(u, location.href).href; } catch { return null; }
+    const u = String(raw).replace(/\\u002F/gi, '/').replace(/\\u0026/gi, '&').replace(/\\\//g, '/').replace(/&amp;/g, '&');
+    try {
+      const url = new URL(u, location.href);
+      url.searchParams.delete('sw-prefetch'); // служебный параметр service worker'а
+      return url.href;
+    } catch { return null; }
   }
+
+  // Один и тот же файл приходит с разных хостов vr-N и с разными параметрами — считаем его одним
+  function keyOf(url) {
+    const m = url.match(/\/video-\d+\/([^/?#]+)\/([^/?#]+)/i);
+    return m ? `ozon:${m[1]}/${m[2]}` : url.split('#')[0];
+  }
+  const videoIdOf = (url) => (url.match(/\/video-\d+\/([^/?#]+)\//i) || [])[1] || null;
 
   function kindOf(url) {
     const p = url.split('?')[0].toLowerCase();
@@ -38,31 +58,34 @@
   }
 
   function isJunk(url) {
-    // отсеиваем сегменты и под-плейлисты, чтобы список не засорялся
     const p = url.split('?')[0].toLowerCase();
     return /\.(ts|m4s|aac)$/.test(p) || /(chunk|segment|frag)[-_]?\d+/.test(p);
   }
 
   function addUrl(raw, source) {
-    if (!raw || raw.startsWith('blob:') || raw.startsWith('data:')) return;
+    if (!raw || /^(blob|data):/i.test(raw)) return null;
     const url = normalizeUrl(raw);
-    if (!url || isJunk(url) || found.has(url)) return;
+    if (!url || !looksLikeVideo(url) || isJunk(url)) return null;
+    const key = keyOf(url);
+    if (found.has(key)) return found.get(key);
     const kind = kindOf(url);
-    // если уже есть master-плейлист из той же папки — вложенные варианты не добавляем
     if (kind === 'hls') {
+      // вложенные варианты master-плейлиста не нужны
       const dir = url.split('?')[0].replace(/[^/]+$/, '');
-      for (const v of found.values()) {
-        if (v.kind === 'hls' && v.url.split('?')[0].startsWith(dir) && v.url !== url) return;
-      }
+      for (const v of found.values()) if (v.kind === 'hls' && v.url.split('?')[0].startsWith(dir)) return v;
     }
-    found.set(url, { url, kind, source, time: Date.now() });
+    const item = { url, kind, source, time: Date.now(), id: videoIdOf(url) };
+    found.set(key, item);
+    LOG('найдено видео', source, url);
     scheduleRender();
+    return item;
   }
 
   function scanText(text, source) {
     if (!text || text.length > 20e6) return;
     if (!/\.(m3u8|mp4|webm|mov)/i.test(text)) return;
-    const m = text.match(VIDEO_RE);
+    if (text.includes('&quot;')) text = text.replace(/&quot;/g, '"');
+    const m = text.match(URL_IN_TEXT_RE);
     if (m) m.forEach((u) => addUrl(u, source));
   }
 
@@ -73,7 +96,7 @@
       const p = origFetch.apply(this, args);
       try {
         const reqUrl = typeof args[0] === 'string' ? args[0] : args[0] && args[0].url;
-        if (reqUrl && /\.(m3u8|mp4|webm|mov)(\?|$)/i.test(reqUrl)) addUrl(reqUrl, 'network');
+        if (looksLikeVideo(reqUrl)) addUrl(reqUrl, 'network');
         p.then((res) => {
           const ct = res.headers.get('content-type') || '';
           if (/json|text|javascript/i.test(ct)) res.clone().text().then((t) => scanText(t, 'api')).catch(() => {});
@@ -81,7 +104,7 @@
       } catch (e) { /* ignore */ }
       return p;
     };
-  } catch (e) { console.warn('[OzonVideo] fetch hook failed', e); }
+  } catch (e) { LOG('не удалось перехватить fetch', e); }
 
   // XHR
   try {
@@ -89,7 +112,7 @@
     const origOpen = XHR.open;
     XHR.open = function (method, url, ...rest) {
       try {
-        if (url && /\.(m3u8|mp4|webm|mov)(\?|$)/i.test(String(url))) addUrl(String(url), 'network');
+        if (looksLikeVideo(String(url))) addUrl(String(url), 'network');
         this.addEventListener('load', function () {
           try {
             if (this.responseType === '' || this.responseType === 'text') scanText(this.responseText, 'api');
@@ -99,38 +122,36 @@
       } catch (e) { /* ignore */ }
       return origOpen.call(this, method, url, ...rest);
     };
-  } catch (e) { console.warn('[OzonVideo] XHR hook failed', e); }
+  } catch (e) { LOG('не удалось перехватить XHR', e); }
 
-  // Resource Timing — ловит запросы, сделанные плеером мимо fetch/XHR
+  // Resource Timing — запросы плеера к видеофайлам
   function scanPerformance() {
     try {
-      W.performance.getEntriesByType('resource').forEach((e) => {
-        if (/\.(m3u8|mp4|webm|mov)(\?|$)/i.test(e.name)) addUrl(e.name, 'network');
-      });
+      W.performance.getEntriesByType('resource').forEach((e) => { if (looksLikeVideo(e.name)) addUrl(e.name, 'network'); });
     } catch (e) { /* ignore */ }
   }
   try {
     new W.PerformanceObserver((list) => {
-      list.getEntries().forEach((e) => {
-        if (/\.(m3u8|mp4|webm|mov)(\?|$)/i.test(e.name)) addUrl(e.name, 'network');
-      });
+      list.getEntries().forEach((e) => { if (looksLikeVideo(e.name)) addUrl(e.name, 'network'); });
     }).observe({ type: 'resource', buffered: true });
   } catch (e) { /* ignore */ }
 
   // DOM
+  function videoUrlFromEl(v) {
+    const cands = [v.currentSrc, v.getAttribute('src')];
+    v.querySelectorAll('source').forEach((s) => cands.push(s.getAttribute('src')));
+    for (const c of cands) { const it = addUrl(c, 'dom'); if (it) return it; }
+    return null;
+  }
+
   function scanDom(root = document) {
-    root.querySelectorAll('video, video source').forEach((el) => {
-      addUrl(el.getAttribute('src'), 'dom');
-      if (el.currentSrc) addUrl(el.currentSrc, 'dom');
-      if (el.tagName === 'VIDEO') attachOverlay(el);
-    });
-    root.querySelectorAll('[data-src], [data-video], [data-video-url]').forEach((el) => {
-      ['data-src', 'data-video', 'data-video-url'].forEach((a) => {
+    root.querySelectorAll('video').forEach(videoUrlFromEl);
+    root.querySelectorAll('[data-src], [data-video], [data-video-url], a[href*="ozone.ru"]').forEach((el) => {
+      ['data-src', 'data-video', 'data-video-url', 'href'].forEach((a) => {
         const v = el.getAttribute(a);
-        if (v && /\.(m3u8|mp4|webm|mov)/i.test(v)) addUrl(v, 'dom');
+        if (looksLikeVideo(v)) addUrl(v, 'dom');
       });
     });
-    // состояние, которое Ozon кладёт прямо в HTML
     root.querySelectorAll('script:not([src]), [data-state]').forEach((el) => {
       if (el.__ovScanned) return;
       el.__ovScanned = true;
@@ -166,11 +187,12 @@
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 60000);
   }
 
-  function baseName(idx) {
+  function baseName(idx, item) {
     const m = location.pathname.match(/product\/(?:[^/]*?-)?(\d+)/);
-    const id = m ? m[1] : 'ozon';
+    const prod = m ? m[1] : 'ozon';
+    if (item && item.id) return `ozon_review_${prod}_${item.id}`;
     const ts = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
-    return `ozon_review_${id}_${idx}_${ts}`;
+    return `ozon_review_${prod}_${idx}_${ts}`;
   }
 
   async function downloadDirect(item, idx, setStatus) {
@@ -178,7 +200,7 @@
       if (e.total) setStatus(Math.round((e.loaded / e.total) * 100) + '%');
       else setStatus((e.loaded / 1048576).toFixed(1) + ' МБ');
     });
-    saveBlob(new Blob([buf], { type: 'video/' + item.kind }), `${baseName(idx)}.${item.kind}`);
+    saveBlob(new Blob([buf], { type: 'video/' + item.kind }), `${baseName(idx, item)}.${item.kind}`);
   }
 
   // --- HLS ---
@@ -289,7 +311,7 @@
     setStatus('плейлист…');
     const { media, text, audio } = await resolveMedia(item.url);
     const v = await downloadPlaylist(media, text, setStatus, audio ? 'видео ' : '');
-    const name = baseName(idx);
+    const name = baseName(idx, item);
     saveBlob(new Blob(v.parts, { type: v.ext === 'mp4' ? 'video/mp4' : 'video/mp2t' }), `${name}.${v.ext}`);
     if (audio) {
       const at = await gmText(audio);
@@ -317,52 +339,69 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Интерфейс
+  // Интерфейс (в Shadow DOM, чтобы стили и перерисовка страницы его не ломали)
   // ---------------------------------------------------------------------------
   const CSS = `
-    #ov-fab{position:fixed;right:16px;bottom:16px;z-index:2147483646;background:#005bff;color:#fff;border:none;
-      border-radius:24px;padding:10px 16px;font:600 14px/1 system-ui,sans-serif;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.25)}
-    #ov-fab[data-n="0"]{background:#8a94a6}
-    #ov-panel{position:fixed;right:16px;bottom:66px;z-index:2147483646;width:380px;max-width:calc(100vw - 32px);max-height:60vh;
-      overflow:auto;background:#fff;color:#001a34;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.3);
-      font:13px/1.35 system-ui,sans-serif;display:none}
-    #ov-panel.open{display:block}
-    #ov-panel header{position:sticky;top:0;background:#fff;padding:10px 12px;border-bottom:1px solid #e5e8ee;
-      display:flex;justify-content:space-between;align-items:center;font-weight:600}
-    #ov-panel header button{background:none;border:none;font-size:18px;cursor:pointer;color:#70757e}
-    .ov-row{padding:8px 12px;border-bottom:1px solid #f0f2f5}
-    .ov-url{word-break:break-all;color:#70757e;font-size:11px;margin:2px 0 6px}
-    .ov-tag{display:inline-block;padding:1px 6px;border-radius:6px;background:#eef3ff;color:#005bff;font-size:11px;font-weight:600;margin-right:4px}
-    .ov-row button{border:none;border-radius:8px;padding:6px 10px;margin-right:6px;cursor:pointer;font:600 12px system-ui,sans-serif}
-    .ov-dl{background:#005bff;color:#fff}.ov-dl:disabled{opacity:.7;cursor:default}
-    .ov-cp{background:#eef0f4;color:#001a34}
-    .ov-empty{padding:14px 12px;color:#70757e}
-    .ov-ovl{position:absolute;top:8px;right:8px;z-index:2147483645;background:rgba(0,91,255,.92);color:#fff;border:none;
-      border-radius:8px;padding:6px 10px;font:600 12px system-ui,sans-serif;cursor:pointer;opacity:0;transition:opacity .15s}
-    .ov-host:hover>.ov-ovl,.ov-ovl:hover{opacity:1}
+    :host{all:initial}
+    *{box-sizing:border-box;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+    #fab{position:fixed;right:16px;bottom:16px;z-index:2147483647;background:#005bff;color:#fff;border:none;
+      border-radius:24px;padding:10px 16px;font-weight:600;font-size:14px;line-height:1;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.25)}
+    #fab[data-n="0"]{background:#8a94a6}
+    #panel{position:fixed;right:16px;bottom:66px;z-index:2147483647;width:390px;max-width:calc(100vw - 32px);max-height:60vh;
+      overflow:auto;background:#fff;color:#001a34;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.3);font-size:13px;line-height:1.35;display:none}
+    #panel.open{display:block}
+    header{position:sticky;top:0;background:#fff;padding:10px 12px;border-bottom:1px solid #e5e8ee;display:flex;justify-content:space-between;align-items:center;font-weight:600}
+    header button{background:none;border:none;font-size:18px;cursor:pointer;color:#70757e}
+    .row{padding:8px 12px;border-bottom:1px solid #f0f2f5}
+    .url{word-break:break-all;color:#70757e;font-size:11px;margin:2px 0 6px}
+    .tag{display:inline-block;padding:1px 6px;border-radius:6px;background:#eef3ff;color:#005bff;font-size:11px;font-weight:600;margin-right:4px}
+    .row button{border:none;border-radius:8px;padding:6px 10px;margin-right:6px;cursor:pointer;font-weight:600;font-size:12px}
+    .dl{background:#005bff;color:#fff}.dl:disabled{opacity:.7;cursor:default}
+    .cp{background:#eef0f4;color:#001a34}
+    .empty{padding:14px 12px;color:#70757e}
+    #ovl{position:fixed;z-index:2147483647;display:none;background:rgba(0,91,255,.95);color:#fff;border:none;border-radius:8px;
+      padding:7px 11px;font-weight:600;font-size:13px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.3)}
   `;
 
-  let fab, panel, list, renderTimer;
+  let host, root, fab, panel, list, ovl, renderTimer;
+  let hoverVideo = null;
 
-  function buildUi() {
-    if (fab || !document.body) return;
-    GM_addStyle(CSS);
-    fab = document.createElement('button');
-    fab.id = 'ov-fab';
-    fab.title = 'Видео из отзывов';
-    fab.addEventListener('click', () => { panel.classList.toggle('open'); scanDom(); scanPerformance(); render(); });
-    panel = document.createElement('div');
-    panel.id = 'ov-panel';
-    panel.innerHTML = '<header><span>Видео на странице</span><button title="Закрыть">×</button></header><div></div>';
-    panel.querySelector('header button').onclick = () => panel.classList.remove('open');
-    list = panel.lastElementChild;
-    document.body.append(panel, fab);
+  function ensureUi() {
+    if (host && host.isConnected) return;
+    const parent = document.body || document.documentElement;
+    if (!parent) return;
+    if (!host) {
+      host = document.createElement('ozon-video-saver');
+      root = host.attachShadow({ mode: 'open' });
+      root.innerHTML = `<style>${CSS}</style>
+        <div id="panel"><header><span>Видео на странице</span><button title="Закрыть">×</button></header><div id="list"></div></div>
+        <button id="fab" data-n="0">⬇ Видео: 0</button>
+        <button id="ovl">⬇ Скачать видео</button>`;
+      fab = root.getElementById('fab');
+      panel = root.getElementById('panel');
+      list = root.getElementById('list');
+      ovl = root.getElementById('ovl');
+      fab.addEventListener('click', () => togglePanel());
+      panel.querySelector('header button').onclick = () => panel.classList.remove('open');
+      ovl.addEventListener('click', onOverlayClick);
+    }
+    // копии без shadow root остаются, если страница пересобрала HTML через innerHTML
+    document.querySelectorAll('ozon-video-saver').forEach((el) => { if (el !== host) el.remove(); });
+    parent.appendChild(host);
+    render();
+  }
+
+  function togglePanel(force) {
+    ensureUi();
+    scanDom();
+    scanPerformance();
+    panel.classList.toggle('open', force);
     render();
   }
 
   function scheduleRender() {
     clearTimeout(renderTimer);
-    renderTimer = setTimeout(render, 200);
+    renderTimer = setTimeout(render, 150);
   }
 
   function render() {
@@ -373,84 +412,121 @@
     if (!panel.classList.contains('open')) return;
     list.textContent = '';
     if (!items.length) {
-      list.innerHTML = '<div class="ov-empty">Пока ничего не найдено. Откройте отзыв с видео (или запустите воспроизведение) — ссылка появится здесь.</div>';
+      list.innerHTML = '<div class="empty">Пока ничего не найдено. Откройте отзыв с видео и запустите воспроизведение — ссылка появится здесь.</div>';
       return;
     }
     items.forEach((item, i) => {
       const row = document.createElement('div');
-      row.className = 'ov-row';
-      row.innerHTML = `<div><span class="ov-tag">${item.kind.toUpperCase()}</span><span class="ov-tag">${item.source}</span>#${i + 1}</div>
-        <div class="ov-url"></div><button class="ov-dl">Скачать</button><button class="ov-cp">Копировать ссылку</button>`;
-      row.querySelector('.ov-url').textContent = item.url;
-      const dl = row.querySelector('.ov-dl');
+      row.className = 'row';
+      row.innerHTML = `<div><span class="tag"></span><span class="tag"></span>#${i + 1}</div><div class="url"></div>
+        <button class="dl">Скачать</button><button class="cp">Копировать ссылку</button>`;
+      const tags = row.querySelectorAll('.tag');
+      tags[0].textContent = item.kind.toUpperCase();
+      tags[1].textContent = item.source;
+      row.querySelector('.url').textContent = item.url;
+      const dl = row.querySelector('.dl');
       dl.onclick = () => download(item, i + 1, dl);
-      row.querySelector('.ov-cp').onclick = (e) => {
+      const cp = row.querySelector('.cp');
+      cp.onclick = () => {
         GM_setClipboard(item.url);
-        e.target.textContent = 'Скопировано';
-        setTimeout(() => (e.target.textContent = 'Копировать ссылку'), 1500);
+        cp.textContent = 'Скопировано';
+        setTimeout(() => (cp.textContent = 'Копировать ссылку'), 1500);
       };
       list.appendChild(row);
     });
   }
 
-  // Кнопка поверх каждого <video>
-  function attachOverlay(video) {
-    if (video.__ovAttached) return;
-    video.__ovAttached = true;
-    const host = video.parentElement;
-    if (!host) return;
-    if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
-    host.classList.add('ov-host');
-    const b = document.createElement('button');
-    b.className = 'ov-ovl';
-    b.textContent = '⬇ Скачать';
-    b.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const src = video.currentSrc || video.src;
-      if (src && !src.startsWith('blob:')) {
-        addUrl(src, 'dom');
-        const url = normalizeUrl(src);
-        const items = [...found.values()];
-        const idx = items.findIndex((x) => x.url === url);
-        if (idx >= 0) return download(items[idx], idx + 1, b);
-      }
-      // blob: (MSE/HLS) — берём самый свежий найденный плейлист
-      scanPerformance();
-      const hls = [...found.values()].filter((x) => x.kind === 'hls').sort((a, c) => c.time - a.time)[0];
-      if (hls) {
-        const idx = [...found.values()].indexOf(hls);
-        return download(hls, idx + 1, b);
-      }
-      panel.classList.add('open');
-      render();
-    }, true);
-    host.appendChild(b);
+  // Кнопка поверх видео. Плеер Ozon накрывает <video> своими слоями, поэтому
+  // видео под курсором ищем по координатам, а кнопку рисуем в своём слое.
+  function videoAt(x, y) {
+    for (const el of document.elementsFromPoint(x, y)) {
+      if (el.tagName === 'VIDEO') return el;
+    }
+    for (const v of document.querySelectorAll('video')) {
+      const r = v.getBoundingClientRect();
+      if (r.width > 40 && r.height > 40 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return v;
+    }
+    return null;
   }
 
+  function placeOverlay() {
+    if (!ovl) return;
+    if (!hoverVideo || !hoverVideo.isConnected) { ovl.style.display = 'none'; return; }
+    const r = hoverVideo.getBoundingClientRect();
+    if (r.width < 40 || r.height < 40) { ovl.style.display = 'none'; return; }
+    ovl.style.display = 'block';
+    ovl.style.top = Math.max(4, r.top + 8) + 'px';
+    ovl.style.left = Math.max(4, r.right - ovl.offsetWidth - 8) + 'px';
+  }
+
+  let moveRaf = 0;
+  function onMouseMove(e) {
+    if (moveRaf) return;
+    moveRaf = requestAnimationFrame(() => {
+      moveRaf = 0;
+      if (e.composedPath && e.composedPath().includes(host)) return; // курсор на нашей кнопке
+      const v = videoAt(e.clientX, e.clientY);
+      if (v !== hoverVideo) {
+        hoverVideo = v;
+        if (v) videoUrlFromEl(v);
+      }
+      placeOverlay();
+    });
+  }
+
+  function onOverlayClick(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    const v = hoverVideo;
+    let item = v ? videoUrlFromEl(v) : null;
+    if (!item) {
+      // src = blob: (MSE) — берём самое свежее найденное видео
+      scanPerformance();
+      item = [...found.values()].sort((a, b) => b.time - a.time)[0];
+    }
+    if (item) {
+      const idx = [...found.values()].indexOf(item) + 1;
+      download(item, idx, ovl);
+    } else {
+      togglePanel(true);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Запуск
+  // ---------------------------------------------------------------------------
   function start() {
-    buildUi();
+    ensureUi();
     scanDom();
     scanPerformance();
     new MutationObserver((muts) => {
       for (const m of muts) {
+        if (m.type === 'attributes') {
+          if (m.target.tagName === 'VIDEO' || m.target.tagName === 'SOURCE') addUrl(m.target.getAttribute('src'), 'dom');
+          continue;
+        }
         for (const n of m.addedNodes) {
           if (n.nodeType !== 1) continue;
-          if (n.tagName === 'VIDEO' || n.tagName === 'SOURCE') scanDom(n.parentElement || document);
+          if (n.tagName === 'VIDEO') videoUrlFromEl(n);
+          else if (n.tagName === 'SOURCE') addUrl(n.getAttribute('src'), 'dom');
           else if (n.querySelector && n.querySelector('video, [data-state]')) scanDom(n);
-        }
-        if (m.type === 'attributes' && m.target.tagName === 'VIDEO') {
-          addUrl(m.target.getAttribute('src'), 'dom');
-          attachOverlay(m.target);
         }
       }
     }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
-    // плеер может стартовать позже — периодически подбираем currentSrc
+
     document.addEventListener('play', (e) => {
-      if (e.target.tagName === 'VIDEO') { addUrl(e.target.currentSrc, 'dom'); attachOverlay(e.target); setTimeout(scanPerformance, 1500); }
+      if (e.target.tagName === 'VIDEO') { videoUrlFromEl(e.target); setTimeout(scanPerformance, 1500); }
     }, true);
+    document.addEventListener('loadstart', (e) => { if (e.target.tagName === 'VIDEO') videoUrlFromEl(e.target); }, true);
+    document.addEventListener('mousemove', onMouseMove, { passive: true, capture: true });
+    window.addEventListener('scroll', placeOverlay, { passive: true, capture: true });
+
+    // SPA Ozon может перерисовать страницу и выкинуть наши элементы — возвращаем их
+    setInterval(() => { ensureUi(); scanPerformance(); }, 2000);
+    LOG('скрипт запущен');
   }
+
+  try { GM_registerMenuCommand('Показать найденные видео', () => togglePanel(true)); } catch (e) { /* ignore */ }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
   else start();
